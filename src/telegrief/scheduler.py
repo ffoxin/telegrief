@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from .admin import Admin
+from .alerts import AlertingDescriber, Alerts
 from .collector import Collector
 from .commands import ABOUT, CommandHandler, menu
 from .config import Settings
@@ -123,8 +124,9 @@ def build_app(
     collector = Collector(user, storage)
     targets = TargetResolver(user, storage, bot.username)
     deliverer = Deliverer(user, bot, settings.max_copy_bytes)
+    alerts = Alerts(bot, user.me_id, settings.alert_bot_token)
     describer = (
-        ClaudeDescriber(settings.anthropic_api_key, settings.index_model)
+        AlertingDescriber(ClaudeDescriber(settings.anthropic_api_key, settings.index_model), alerts)
         if settings.anthropic_api_key
         else None
     )

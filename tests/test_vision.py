@@ -9,7 +9,7 @@ import pytest
 
 from telegrief.errors import Busy
 from telegrief.models import Image
-from telegrief.vision import ClaudeDescriber, Reading, Undescribable, parse
+from telegrief.vision import ClaudeDescriber, Reading, Refused, Undescribable, parse
 
 
 class FakeMessages:
@@ -76,9 +76,9 @@ async def test_describe_without_post_text() -> None:
 
 
 async def test_refusal_and_rejected_request_are_permanent() -> None:
-    for stop_reason in ("refusal", "max_tokens"):
+    for stop_reason, error in (("refusal", Refused), ("max_tokens", Undescribable)):
         d, _ = describer(reply('{"texts": ["cut', stop_reason=stop_reason))
-        with pytest.raises(Undescribable):
+        with pytest.raises(error):
             await d.describe([Image(b"one", "image/jpeg")], "")
 
     response = httpx2.Response(400, request=httpx2.Request("POST", "https://api.anthropic.com"))

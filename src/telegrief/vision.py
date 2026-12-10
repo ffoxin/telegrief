@@ -56,6 +56,10 @@ class Undescribable(Exception):
     """The pictures will never be described (rejected or refused); retrying is pointless."""
 
 
+class Refused(Undescribable):
+    """Claude declined these pictures: about the post, not a failure of the service."""
+
+
 class Describer(Protocol):
     async def describe(self, images: Sequence[Image], text: str) -> Reading: ...
 
@@ -97,8 +101,10 @@ class ClaudeDescriber:
             raise Busy(f"Anthropic: {exc.message}") from exc
         except anthropic.BadRequestError as exc:
             raise Undescribable(exc.message) from exc
-        if response.stop_reason in ("refusal", "max_tokens"):
-            raise Undescribable(str(response.stop_reason))
+        if response.stop_reason == "refusal":
+            raise Refused("refused")
+        if response.stop_reason == "max_tokens":
+            raise Undescribable("the answer was cut at max_tokens")
         answer = "".join(b.text for b in response.content if b.type == "text")
         return parse(answer)
 

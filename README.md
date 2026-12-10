@@ -141,7 +141,9 @@ goes out. It looks at the renditions Telegram keeps of every picture, large
 enough to read. The text on pictures is read by Claude, when
 `ANTHROPIC_API_KEY` is set, and only for pictures that match nothing by their
 looks; that reading is the one the [search index](#search) keeps, so a
-delivered picture is read once. Videos are not read. Posts delivered before the
+delivered picture is read once. When Claude fails to read them (a rejected
+request, an answer that is not a reading, the API down; not a rate limit or a
+refusal of one post), the infrastructure bot tells you (`ALERT_BOT_TOKEN`). Videos are not read. Posts delivered before the
 check existed are not compared with, nor is the text on pictures delivered
 before it was read. `/folder <name> dedup=off` turns it off.
 
@@ -211,7 +213,11 @@ times in replies), `AUTO_NEXT_MIN_INTERVAL_S` (120), `AUTO_NEXT_READ_FRACTION`
 automatically), `MAX_COPY_MB` (200), `ANTHROPIC_API_KEY`
 (unset or empty: pictures are not indexed), `INDEX_MODEL` (`claude-haiku-5-5`),
 `GROQ_API_KEY` (unset or empty: speech is not indexed), `STT_MODEL`
-(`whisper-large-v3`), `METRICS_FILE` (unset: no metrics), `ADMIN_PORT` (unset: no admin page),
+(`whisper-large-v3`), `ALERT_BOT_TOKEN` (a separate bot, such as your
+infrastructure alerts bot, that tells you when Claude fails to read pictures,
+at most once per 6 hours for one kind of error; you must have started a chat
+with it; unset: telegrief's own bot tells you), `METRICS_FILE` (unset: no
+metrics), `ADMIN_PORT` (unset: no admin page),
 `DATA_DIR` (`/app/data`), `LOG_LEVEL`
 (INFO). Everything per folder is set with `/folder` and stored in the SQLite
 database under `DATA_DIR`.

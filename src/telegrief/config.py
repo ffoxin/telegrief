@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # Transcribes speech in videos and audio for the search index.
     groq_api_key: str | None = None
     stt_model: str = "whisper-large-v3"
+    # The infrastructure bot that alerts the owner when Claude fails to read pictures;
+    # unset: telegrief's own bot does.
+    alert_bot_token: str | None = None
     # Prometheus text file for node-exporter's textfile collector; unset: no metrics.
     metrics_file: Path | None = None
     # Port of the admin web page (search index browser); unset: no web server. It trusts
@@ -50,7 +53,7 @@ class Settings(BaseSettings):
             raise ValueError(f"unknown timezone: {value}") from exc
         return value
 
-    @field_validator("anthropic_api_key", "groq_api_key")
+    @field_validator("anthropic_api_key", "groq_api_key", "alert_bot_token")
     @classmethod
     def _blank_key_is_none(cls, value: str | None) -> str | None:
         return (value or "").strip() or None
