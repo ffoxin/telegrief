@@ -1,11 +1,11 @@
-"""In-memory stand-ins for the Telegram gateways used by unit tests."""
+"""In-memory stand-ins for the Telegram gateways and Claude used by unit tests."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 
-from telegrief.models import ChannelInfo, PostContent, PostSample, RawPost
+from telegrief.models import ChannelInfo, Image, PostContent, PostSample, RawPost
 from telegrief.tg.protocols import (
     ChannelUnavailable,
     CommandHandlerFn,
@@ -20,6 +20,23 @@ from telegrief.tg.protocols import (
     SessionDead,
     TargetUnavailable,
 )
+from telegrief.vision import Reading
+
+
+class FakeDescriber:
+    """Reads the text a test put on each picture, by its bytes, and describes them all."""
+
+    def __init__(self, texts: dict[bytes, str] | None = None) -> None:
+        self.texts = texts if texts is not None else {}
+        self.calls: list[tuple[int, str]] = []  # pictures and post text of each call
+        self.error: Exception | None = None
+
+    async def describe(self, images: Sequence[Image], text: str) -> Reading:
+        self.calls.append((len(images), text))
+        if self.error is not None:
+            raise self.error
+        texts = tuple(self.texts.get(image.data, "") for image in images)
+        return Reading(texts, f"описание {len(images)} картинок")
 
 
 class FakeUser:

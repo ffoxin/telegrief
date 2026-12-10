@@ -221,6 +221,7 @@ class IndexEntry:
     state: IndexState = IndexState.PENDING
     attempts: int = 0
     error: str | None = None
+    pictures_read: bool = False  # media_text came with the post, read before delivery
 
     @property
     def msg_id(self) -> int:

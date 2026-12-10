@@ -2,10 +2,9 @@ FROM python:3.12-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /uvx /bin/
 
-# ffmpeg cuts the sound out of videos and audio for the search index; tesseract reads
-# the text on pictures for duplicate detection.
+# ffmpeg cuts the sound out of videos and audio for the search index.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-rus \
+    && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 app \

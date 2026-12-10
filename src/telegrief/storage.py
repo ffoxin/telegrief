@@ -131,6 +131,7 @@ def _index_entry_from_row(row: aiosqlite.Row) -> IndexEntry:
         state=IndexState(row["state"]),
         attempts=row["attempts"],
         error=row["error"],
+        pictures_read=bool(row["pictures_read"]),
     )
 
 
@@ -696,14 +697,24 @@ class Storage:
 
     # ---- search index --------------------------------------------------------
 
-    async def index_add(self, folder: str, target: int, item: QueueItem, now: datetime) -> bool:
-        """Queue a delivered post for indexing; False if it is already in the index."""
+    async def index_add(
+        self,
+        folder: str,
+        target: int,
+        item: QueueItem,
+        now: datetime,
+        media_text: str | None = None,
+    ) -> bool:
+        """Queue a delivered post for indexing; False if it is already in the index.
+
+        ``media_text`` is what was read off its pictures already; None: not read yet.
+        """
         cur = await self._conn.execute(
             """
             INSERT OR IGNORE INTO post_index
                 (folder, channel_id, msg_id, msg_ids, date, target, sent_msg_id, state,
-                 created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                 media_text, pictures_read, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
             """,
             (
                 folder,
@@ -713,6 +724,8 @@ class Storage:
                 item.date.isoformat(),
                 target,
                 item.sent_msg_id,
+                media_text or "",
+                int(media_text is not None),
                 now.isoformat(),
             ),
         )

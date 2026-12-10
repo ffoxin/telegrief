@@ -21,7 +21,6 @@ from .delivery import Deliverer
 from .digest import DigestService
 from .indexer import Indexer
 from .metrics import MetricsWriter
-from .ocr import tesseract
 from .speech import GroqTranscriber
 from .storage import Storage
 from .targets import TargetResolver
@@ -130,7 +129,7 @@ def build_app(
         else None
     )
     if describer is None:
-        logger.info("no ANTHROPIC_API_KEY: pictures are not indexed")
+        logger.info("no ANTHROPIC_API_KEY: pictures are not indexed nor compared by their text")
     transcriber = (
         GroqTranscriber(settings.groq_api_key, settings.stt_model)
         if settings.groq_api_key
@@ -139,9 +138,6 @@ def build_app(
     if transcriber is None:
         logger.info("no GROQ_API_KEY: speech in videos and audio is not indexed")
     indexer = Indexer(user, storage, describer, transcriber)
-    read_text = tesseract()
-    if read_text is None:
-        logger.info("no tesseract: text on pictures is not compared for duplicates")
     service = DigestService(
         user=user,
         bot=bot,
@@ -153,7 +149,7 @@ def build_app(
         clock=_utcnow,
         on_fatal=on_fatal,
         indexer=indexer,
-        deduper=Deduper(user, storage, read_text=read_text),
+        deduper=Deduper(user, storage, describer=describer),
     )
     commands = CommandHandler(
         service, user, storage, collector, targets, ZoneInfo(settings.tz), _utcnow, indexer

@@ -1,7 +1,9 @@
 """Duplicates: a post whose text, pictures or videos a folder's digest already got.
 
-A post is checked right before delivery against the folder's delivered posts, so of
-several copies the best-scored one is delivered and the rest are dropped.
+A post is checked against the folder's delivered posts right before delivery, so of
+several copies the best-scored one is delivered and the rest are dropped. The posts of
+the next batch are signed ahead of time, while the current one is being read, so that a
+batch goes out without waiting for Telegram downloads and Claude.
 
 Media decides for a post that has any: it is a duplicate when every attachment was in
 one delivered post. Two attachments are the same when Telegram's file id is (a forward,
@@ -11,8 +13,10 @@ hash finds candidates, then a 32×32 greyscale grid confirms them block by block
 tells a recompressed copy from the same meme template with another caption.
 
 Two still pictures are also the same when they carry the same long text: one screenshot
-cropped, framed or scaled another way, where the pictures no longer line up. The text is
-read by Tesseract; only words of letters count, as it reads icons and counters as junk.
+cropped, framed or scaled another way, where the pictures no longer line up. Claude reads
+the text, only off pictures that match nothing by their looks, and the same reading goes
+to the search index. Only words of letters count: counters and dates differ between two
+screenshots of one post.
 
 Text decides for a post without media: the same words, or, for longer texts, four
 fifths of them (a channel's signature under a copied text). Under a picture, text only
@@ -28,7 +32,7 @@ import asyncio
 import hashlib
 import io
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -36,9 +40,10 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 from PIL import Image
 
-from .models import PostSample, QueueItem
-from .ocr import TextReader
+from . import models
+from .models import ImageType, PostSample, QueueItem
 from .tg.protocols import SessionDead, UserGateway
+from .vision import Describer, Reading
 
 if TYPE_CHECKING:
     from .storage import Storage
@@ -65,6 +70,8 @@ DURATION_SLACK_S = 1
 # Text on pictures. One screenshot cropped another way shares 95% of its words or more;
 # fewer words than this are a meme caption, which another picture may well carry.
 PICTURE_TEXT_WORDS = 20
+# Ahead of a batch of N, up to PREPARE_DEPTH × N queued posts are signed to find N new ones.
+PREPARE_DEPTH = 3
 
 MatchKind = Literal["media", "text"]
 
@@ -225,23 +232,49 @@ def same_media(a: MediaPrint, b: MediaPrint, *, confirm: bool = True) -> bool:
 # ---- posts -------------------------------------------------------------------
 
 
-def sign(
-    channel_id: int, msg_id: int, sample: PostSample, read_text: TextReader | None = None
-) -> Signature:
-    """``read_text`` reads the text off still pictures; without it only their looks count."""
+def sign(channel_id: int, msg_id: int, sample: PostSample) -> Signature:
     words, sketch = text_sketch(sample.text)
     media: list[MediaPrint] = []
     for item in sample.media:
-        picture = item.picture
-        printed = picture_print(picture) if picture else None
-        if picture is None or printed is None:
-            media.append(MediaPrint(item.id, item.duration))
-            continue
-        on_picture: tuple[int, frozenset[int]] = (0, frozenset())
-        if read_text is not None and item.duration is None:
-            on_picture = picture_sketch(read_text(picture))
-        media.append(MediaPrint(item.id, item.duration, *printed, *on_picture))
+        printed = picture_print(item.picture) if item.picture else None
+        coarse, fine = printed if printed is not None else (None, None)
+        media.append(MediaPrint(item.id, item.duration, coarse, fine))
     return Signature(channel_id, msg_id, words, sketch, tuple(media))
+
+
+def stills(signature: Signature) -> list[int]:
+    """Positions of the attachments whose text is worth reading: printed, not videos."""
+    return [
+        position
+        for position, m in enumerate(signature.media)
+        if m.coarse is not None and m.duration is None
+    ]
+
+
+def with_texts(signature: Signature, texts: Mapping[int, str]) -> Signature:
+    """The signature with the text read off its pictures, by position."""
+    media = list(signature.media)
+    for position, text in texts.items():
+        words, sketch = picture_sketch(text)
+        media[position] = replace(media[position], words=words, sketch=sketch)
+    return replace(signature, media=tuple(media))
+
+
+_IMAGE_TYPES: dict[str, ImageType] = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+
+
+def picture_type(data: bytes) -> ImageType | None:
+    """The media type Claude is told for a picture; None for a kind it does not take."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return _IMAGE_TYPES.get(image.format or "")
+    except Exception:  # Pillow raises a dozen unrelated types on a broken file
+        return None
 
 
 def match(post: Signature, known: Signature, *, confirm: bool = True) -> MatchKind | None:
@@ -262,10 +295,27 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+@dataclass(frozen=True)
+class Checked:
+    """A post as duplicate detection sees it, and the delivered post it repeats."""
+
+    signature: Signature | None  # None: the post could not be read; it goes out unchecked
+    reading: Reading | None = None  # what Claude read off its pictures, for the search index
+    duplicate: Duplicate | None = None
+
+
+@dataclass(frozen=True)
+class _Signed:
+    signature: Signature | None
+    reading: Reading | None = None
+
+
 class Deduper:
     """Signs posts and finds them among the signatures of a folder's delivered posts.
 
-    Never fails a batch: a post that cannot be read or compared is delivered.
+    A post is signed once, by ``prepare`` ahead of its batch or by ``check`` when its
+    batch comes first; the two share the work when they meet on one post. Never fails a
+    batch: a post that cannot be read or compared is delivered.
     """
 
     def __init__(
@@ -274,12 +324,13 @@ class Deduper:
         storage: Storage,
         clock: Callable[[], datetime] = _utcnow,
         *,
-        read_text: TextReader | None = None,
+        describer: Describer | None = None,
     ) -> None:
         self._user = user
         self._storage = storage
         self._clock = clock
-        self._read_text = read_text
+        self._describer = describer
+        self._signed: dict[tuple[int, int, int], asyncio.Task[_Signed]] = {}
 
     async def known(self, folder_id: int) -> list[Signature]:
         """Signatures of the folder's delivered posts, fine grids left in the database."""
@@ -289,23 +340,94 @@ class Deduper:
             logger.exception("folder {}: cannot load signatures", folder_id)
             return []
 
-    async def check(
-        self, folder_id: int, item: QueueItem, known: list[Signature]
-    ) -> tuple[Signature | None, Duplicate | None]:
-        """The post's signature (None when unreadable) and what it duplicates, if anything."""
+    async def prepare(self, folder_id: int, size: int) -> int:
+        """Sign the posts next in the folder's queue until ``size`` of them are new.
+
+        Returns how many new ones there are. Duplicates stay in the queue: the batch drops
+        them, and counts them in its footer.
+        """
+        known = await self.known(folder_id)
+        pending = await self._storage.pending_items(folder_id, size * PREPARE_DEPTH)
+        queued = {(item.channel_id, item.msg_id) for item in pending}
+        for key in [k for k in self._signed if k[0] == folder_id and k[1:] not in queued]:
+            del self._signed[key]  # delivered, dropped or pruned since
+        new = 0
+        for item in pending:
+            if new >= size:
+                break
+            checked = await self.check(folder_id, item, known)
+            if checked.duplicate is not None:
+                continue
+            new += 1
+            if checked.signature is not None:
+                known.append(checked.signature)  # a later copy of it is a duplicate
+        return new
+
+    async def check(self, folder_id: int, item: QueueItem, known: list[Signature]) -> Checked:
+        """The post's signature, signed ahead or now, and the delivered post it repeats."""
+        key = (folder_id, item.channel_id, item.msg_id)
+        task = self._signed.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._sign(folder_id, item, known))
+            self._signed[key] = task
+        try:
+            signed = await asyncio.shield(task)
+        except BaseException:
+            if task.done() and self._signed.get(key) is task:
+                del self._signed[key]
+            raise
+        if signed.signature is None:
+            if self._signed.get(key) is task:
+                del self._signed[key]  # unreadable for now: the next check tries again
+            return Checked(None)
+        try:
+            duplicate = await self._find(folder_id, signed.signature, known)
+        except Exception as exc:
+            logger.warning("{}/{}: not compared: {}", item.channel_id, item.msg_id, exc)
+            return Checked(None, signed.reading)
+        return Checked(signed.signature, signed.reading, duplicate)
+
+    async def _sign(self, folder_id: int, item: QueueItem, known: list[Signature]) -> _Signed:
         try:
             sample = await self._user.post_sample(item.channel_id, list(item.msg_ids))
-            signature = await asyncio.to_thread(
-                sign, item.channel_id, item.msg_id, sample, self._read_text
-            )
-            return signature, await self._find(folder_id, signature, known)
+            signature = await asyncio.to_thread(sign, item.channel_id, item.msg_id, sample)
+            if self._describer is None or not stills(signature):
+                return _Signed(signature)
+            if await self._find(folder_id, signature, known) is not None:
+                return _Signed(signature)  # a copy by its looks: its text adds nothing
+            return await self._read(signature, sample)
         except SessionDead:
             raise
         except Exception as exc:
             logger.warning(
                 "{}/{}: not checked for duplicates: {}", item.channel_id, item.msg_id, exc
             )
-            return None, None
+            return _Signed(None)
+
+    async def _read(self, signature: Signature, sample: PostSample) -> _Signed:
+        """Claude reads the still pictures; without a reading their looks still count."""
+        assert self._describer is not None
+        positions: list[int] = []
+        images: list[models.Image] = []
+        for position in stills(signature):
+            data = sample.media[position].picture
+            media_type = picture_type(data) if data else None
+            if data and media_type is not None:
+                positions.append(position)
+                images.append(models.Image(data, media_type))
+        if not images:
+            return _Signed(signature)
+        where = f"{signature.channel_id}/{signature.msg_id}"
+        try:
+            reading = await self._describer.describe(images, sample.text)
+        except Exception as exc:  # rate limit, refusal, network: the index reads them later
+            logger.info("{}: pictures not read: {}", where, exc)
+            return _Signed(signature)
+        if len(reading.texts) != len(positions):
+            logger.info("{}: {} texts for {} pictures", where, len(reading.texts), len(positions))
+            return _Signed(signature, reading)
+        texts = dict(zip(positions, reading.texts, strict=True))
+        return _Signed(with_texts(signature, texts), reading)
 
     async def _find(
         self, folder_id: int, signature: Signature, known: list[Signature]

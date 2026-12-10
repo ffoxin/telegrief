@@ -115,6 +115,12 @@ best-scored one is the one you see. The footer of the batch says how many were
 dropped (`♻️ 2 duplicates dropped`) and `/dups` lists them next to the posts
 they repeat. Each folder is compared with its own digest only.
 
+The comparing is done ahead: as soon as a batch is sent, while you read it,
+the posts next in the queue are downloaded, read and compared until there are
+enough new ones for the next batch; a fetch or a change of scoring starts that
+again. So the next batch goes out without waiting. A post that got ahead of
+the prepared ones (a fresh, better-scored one) is checked when its batch goes.
+
 - **A post with media** is a repeat when every picture or video of it was in
   one delivered post. Two attachments are the same when Telegram's file is
   (a forward, a re-send), or when they look the same: the picture itself, or
@@ -132,11 +138,12 @@ they repeat. Each folder is compared with its own digest only.
 
 The check errs on the side of delivering: a post it cannot read or compare
 goes out. It looks at the renditions Telegram keeps of every picture, large
-enough to read, and Tesseract reads the text on them on this machine (Russian
-and English; without `tesseract` installed that part is skipped): nothing is
-sent to an outside service. Posts delivered before the check existed are not
-compared with, nor is the text on pictures delivered before it was read.
-`/folder <name> dedup=off` turns it off.
+enough to read. The text on pictures is read by Claude, when
+`ANTHROPIC_API_KEY` is set, and only for pictures that match nothing by their
+looks; that reading is the one the [search index](#search) keeps, so a
+delivered picture is read once. Videos are not read. Posts delivered before the
+check existed are not compared with, nor is the text on pictures delivered
+before it was read. `/folder <name> dedup=off` turns it off.
 
 ## Search
 
@@ -146,7 +153,8 @@ and two optional parts:
 
 - **Pictures**, when `ANTHROPIC_API_KEY` is set: what Claude reads off them,
   the text on them and a sentence or two about what they show. Every picture
-  of an album is read.
+  of an album is read. Pictures that duplicate detection already read before
+  delivery are not read again.
 - **Speech**, when `GROQ_API_KEY` is set: what Groq's Whisper hears in videos,
   round videos, voice messages and audio files. ffmpeg cuts out the first
   2 minutes of sound; files over 50 MB, GIFs and muted videos are skipped.
