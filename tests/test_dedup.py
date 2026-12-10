@@ -1,6 +1,7 @@
 import io
 import random
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from telegrief.dedup import (
     fine_difference,
     match,
     picture_print,
+    picture_sketch,
     same_media,
+    same_picture_text,
     same_text,
     sign,
     similarity,
@@ -150,6 +153,47 @@ def test_similarity_of_long_texts_is_estimated_from_the_sketch() -> None:
     assert similarity(a, text_sig(" ".join(f"другое{i}" for i in range(400)))) == 0
 
 
+# ---- text on pictures ------------------------------------------------------------
+
+SCREENSHOT = (
+    "annkei_web А я продолжу пропаганду хороших новостей и человечных поступков. "
+    "Доктор химических наук Людмила Кочева и её команда обнаружили, что целлюлоза из "
+    "стеблей борщевика способна связывать радиоактивный уран-238. Что это значит? "
+    "Растение, с которым годами борются по всей стране, может стать доступным сырьём "
+    "для очистки загрязнённой воды, одновременно сокращая распространение самого "
+    "растения. ♡ O38k 128 443 125"
+)
+
+
+def with_text(media: MediaPrint, text: str) -> MediaPrint:
+    words, sketch = picture_sketch(text)
+    return replace(media, words=words, sketch=sketch)
+
+
+def test_picture_sketch_keeps_only_words_of_letters() -> None:
+    # OCR reads an icon by a counter as junk like "O38k"; nicknames vary between copies
+    assert picture_sketch("Уран-238 ♡ O38k 128 eina_grally БОРЩЕВИК") == text_sketch(
+        "уран борщевик"
+    )
+
+
+def test_one_screenshot_cropped_another_way_is_the_same_picture() -> None:
+    framed = with_text(printed(jpeg(picture(11)), "a"), "fish alexfish001 " + SCREENSHOT)
+    cropped = with_text(printed(jpeg(picture(12)), "b"), SCREENSHOT.replace("O38k", "Q38kk"))
+    assert not same_media(replace(framed, words=0), replace(cropped, words=0))  # looks differ
+    assert same_picture_text(framed, cropped)
+    assert same_media(framed, cropped, confirm=False)
+    assert same_media(framed, cropped)
+
+
+def test_pictures_with_short_or_different_texts_differ() -> None:
+    a, b = printed(jpeg(picture(11)), "a"), printed(jpeg(picture(12)), "b")
+    caption = "когда пришёл домой, а там кот"  # one meme caption over two pictures
+    assert not same_media(with_text(a, caption), with_text(b, caption))
+    assert not same_media(with_text(a, SCREENSHOT), with_text(b, NEWS + " " + OTHER))
+    assert not same_media(with_text(a, SCREENSHOT), b)  # nothing read off one of them
+
+
 # ---- posts ---------------------------------------------------------------------
 
 A = printed(jpeg(picture(11), side=320), "photo:1")
@@ -167,6 +211,7 @@ def test_media_post_repeats_when_every_attachment_was_in_one_post() -> None:
     assert match(post(A_COPY, B), post(A)) is None  # the album brings something new
     assert match(post(A_COPY), post(B)) is None
     assert match(post(A_COPY), post()) is None
+    assert match(post(with_text(A, SCREENSHOT)), post(with_text(B, SCREENSHOT))) == "media"
 
 
 def test_captions_do_not_matter_unless_both_are_long_and_different() -> None:
@@ -198,6 +243,30 @@ def test_sign_prints_pictures_and_keeps_unreadable_media_by_id() -> None:
     assert first.coarse is not None and first.fine is not None and len(first.fine) == 1024
     assert second == MediaPrint("document:2", 30)
     assert third == MediaPrint("photo:3")
+    assert first.words == 0  # nothing to read the text with
+
+
+def test_sign_reads_the_text_of_still_pictures_only() -> None:
+    read: list[bytes] = []
+
+    def read_text(data: bytes) -> str:
+        read.append(data)
+        return SCREENSHOT
+
+    photo, cover = jpeg(picture(11)), jpeg(picture(12), side=320)
+    sample = PostSample(
+        "",
+        (
+            MediaSample("photo:1", photo),
+            MediaSample("document:2", cover, 30),  # a video goes by its cover and length
+            MediaSample("photo:3", b"broken"),
+        ),
+    )
+    first, video, broken = sign(CH, 5, sample, read_text).media
+    assert (first.words, first.sketch) == picture_sketch(SCREENSHOT)
+    assert video.coarse is not None and video.words == 0
+    assert broken == MediaPrint("photo:3")
+    assert read == [photo]
 
 
 # ---- Deduper over the database ---------------------------------------------------
@@ -227,14 +296,16 @@ def item(folder_id: int, msg_id: int) -> QueueItem:
 
 async def test_signatures_round_trip_without_fine_grids(storage: Storage) -> None:
     folder = await storage.create_folder("Memes", FolderConfig(), NOW)
-    signature = post(A, MediaPrint("document:9", 12), text=NEWS, msg_id=7)
+    screenshot = with_text(B, SCREENSHOT)
+    signature = post(A, MediaPrint("document:9", 12), screenshot, text=NEWS, msg_id=7)
     await storage.save_signature(folder.id, signature, NOW)
     await storage.save_signature(folder.id, signature, NOW)  # saving twice replaces
     (loaded,) = await storage.signatures(folder.id)
     assert loaded.media[0] == MediaPrint("photo:1", None, A.coarse)
     assert loaded.media[1] == MediaPrint("document:9", 12)
+    assert loaded.media[2] == replace(screenshot, fine=None)
     assert (loaded.words, loaded.sketch) == (signature.words, signature.sketch)
-    assert await storage.fine_prints(folder.id, CH, 7) == {0: A.fine}
+    assert await storage.fine_prints(folder.id, CH, 7) == {0: A.fine, 2: B.fine}
     await storage.delete_folder(folder.id)
     assert await storage.signatures(folder.id) == []
 
@@ -264,6 +335,26 @@ async def test_deduper_finds_a_copy_delivered_earlier(storage: Storage) -> None:
     assert (duplicate.of.msg_id, duplicate.by) == (1, "media")
     recaptioned, duplicate = await deduper.check(folder.id, item(folder.id, 3), known)
     assert recaptioned is not None and duplicate is None
+
+
+async def test_deduper_finds_a_screenshot_cropped_another_way(storage: Storage) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    user = FakeUser()
+    framed, cropped, other = (jpeg(picture(seed)) for seed in (11, 12, 13))
+    texts = {framed: "fish alexfish001 " + SCREENSHOT, cropped: SCREENSHOT, other: NEWS}
+    deduper = Deduper(user, storage, lambda: NOW, read_text=texts.__getitem__)
+    for msg_id, data in enumerate((framed, cropped, other), start=1):
+        user.samples[(CH, msg_id)] = PostSample("", (MediaSample(f"photo:{msg_id}", data),))
+
+    first, _ = await deduper.check(folder.id, item(folder.id, 1), [])
+    assert first is not None
+    await deduper.remember(folder.id, first, [])
+
+    known = await deduper.known(folder.id)  # the text comes from the database
+    _, duplicate = await deduper.check(folder.id, item(folder.id, 2), known)
+    assert duplicate is not None and duplicate.of.msg_id == 1
+    _, duplicate = await deduper.check(folder.id, item(folder.id, 3), known)
+    assert duplicate is None
 
 
 async def test_deduper_lets_an_unreadable_post_through(storage: Storage) -> None:

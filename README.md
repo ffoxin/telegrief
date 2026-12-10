@@ -120,7 +120,10 @@ they repeat. Each folder is compared with its own digest only.
   (a forward, a re-send), or when they look the same: the picture itself, or
   for a video its cover and length. A recompressed or resized copy matches;
   a cropped or watermarked one usually does not, and neither does the same meme
-  template with another caption. The caption is ignored, unless both posts
+  template with another caption. Two pictures also match when they carry the
+  same long text, 20 words or more with four fifths of them in common, however
+  they are cropped or framed: one screenshot of a post, reposted with or
+  without someone's header around it. The caption is ignored, unless both posts
   carry a long text (15 words or more) and the texts differ: one cover picture
   over two different stories is two posts.
 - **A post without media** is a repeat when its text is: the same words,
@@ -128,9 +131,12 @@ they repeat. Each folder is compared with its own digest only.
   them, which is a copied text with another channel's signature under it.
 
 The check errs on the side of delivering: a post it cannot read or compare
-goes out. It looks at the small renditions Telegram keeps of every picture,
-nothing is sent to an outside service. Posts delivered before the check
-existed are not compared with. `/folder <name> dedup=off` turns it off.
+goes out. It looks at the renditions Telegram keeps of every picture, large
+enough to read, and Tesseract reads the text on them on this machine (Russian
+and English; without `tesseract` installed that part is skipped): nothing is
+sent to an outside service. Posts delivered before the check existed are not
+compared with, nor is the text on pictures delivered before it was read.
+`/folder <name> dedup=off` turns it off.
 
 ## Search
 

@@ -39,6 +39,15 @@ INDEX_FILTERS = {
 }
 
 
+def _pack_sketch(sketch: frozenset[int]) -> bytes:
+    return b"".join(h.to_bytes(4, "big") for h in sorted(sketch))
+
+
+def _unpack_sketch(blob: bytes | None) -> frozenset[int]:
+    blob = blob or b""
+    return frozenset(int.from_bytes(blob[i : i + 4], "big") for i in range(0, len(blob), 4))
+
+
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
@@ -553,14 +562,13 @@ class Storage:
 
     async def save_signature(self, folder_id: int, signature: Signature, now: datetime) -> None:
         key = (folder_id, signature.channel_id, signature.msg_id)
-        sketch = b"".join(h.to_bytes(4, "big") for h in sorted(signature.sketch))
         await self._conn.execute(
             """
             INSERT OR REPLACE INTO signatures
                 (folder_id, channel_id, msg_id, words, sketch, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (*key, signature.words, sketch, now.isoformat()),
+            (*key, signature.words, _pack_sketch(signature.sketch), now.isoformat()),
         )
         await self._conn.execute(
             "DELETE FROM signature_media WHERE folder_id = ? AND channel_id = ? AND msg_id = ?",
@@ -569,8 +577,9 @@ class Storage:
         await self._conn.executemany(
             """
             INSERT INTO signature_media
-                (folder_id, channel_id, msg_id, position, media_id, duration, coarse, fine)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (folder_id, channel_id, msg_id, position, media_id, duration, coarse, fine,
+                 words, sketch)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -580,6 +589,8 @@ class Storage:
                     m.duration,
                     f"{m.coarse:016x}" if m.coarse is not None else None,
                     m.fine,
+                    m.words,
+                    _pack_sketch(m.sketch) if m.words else None,
                 )
                 for position, m in enumerate(signature.media)
             ],
@@ -591,7 +602,8 @@ class Storage:
         media: dict[tuple[int, int], list[MediaPrint]] = {}
         for row in await self._fetchall(
             """
-            SELECT channel_id, msg_id, media_id, duration, coarse FROM signature_media
+            SELECT channel_id, msg_id, media_id, duration, coarse, words, sketch
+            FROM signature_media
             WHERE folder_id = ? ORDER BY channel_id, msg_id, position
             """,
             (folder_id,),
@@ -601,6 +613,8 @@ class Storage:
                     row["media_id"],
                     row["duration"],
                     int(row["coarse"], 16) if row["coarse"] is not None else None,
+                    words=row["words"],
+                    sketch=_unpack_sketch(row["sketch"]),
                 )
             )
         rows = await self._fetchall(
@@ -613,10 +627,7 @@ class Storage:
                 channel_id=row["channel_id"],
                 msg_id=row["msg_id"],
                 words=row["words"],
-                sketch=frozenset(
-                    int.from_bytes(row["sketch"][i : i + 4], "big")
-                    for i in range(0, len(row["sketch"]), 4)
-                ),
+                sketch=_unpack_sketch(row["sketch"]),
                 media=tuple(media.get((row["channel_id"], row["msg_id"]), ())),
             )
             for row in rows

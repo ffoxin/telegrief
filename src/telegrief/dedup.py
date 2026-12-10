@@ -10,6 +10,10 @@ of a video plus its length. Pictures are compared in two steps: a 64-bit differe
 hash finds candidates, then a 32×32 greyscale grid confirms them block by block, which
 tells a recompressed copy from the same meme template with another caption.
 
+Two still pictures are also the same when they carry the same long text: one screenshot
+cropped, framed or scaled another way, where the pictures no longer line up. The text is
+read by Tesseract; only words of letters count, as it reads icons and counters as junk.
+
 Text decides for a post without media: the same words, or, for longer texts, four
 fifths of them (a channel's signature under a copied text). Under a picture, text only
 vetoes: the same cover over two long, different texts is two posts.
@@ -33,6 +37,7 @@ from loguru import logger
 from PIL import Image
 
 from .models import PostSample, QueueItem
+from .ocr import TextReader
 from .tg.protocols import SessionDead, UserGateway
 
 if TYPE_CHECKING:
@@ -57,6 +62,9 @@ FINE_MAX_DIFFERENCE = 8.0
 MIN_CONTRAST = 32  # a flat picture (a black first frame) looks like every other one
 MAX_PIXELS = 50_000_000
 DURATION_SLACK_S = 1
+# Text on pictures. One screenshot cropped another way shares 95% of its words or more;
+# fewer words than this are a meme caption, which another picture may well carry.
+PICTURE_TEXT_WORDS = 20
 
 MatchKind = Literal["media", "text"]
 
@@ -67,6 +75,8 @@ class MediaPrint:
     duration: int | None = None
     coarse: int | None = None  # difference hash, 64 bits
     fine: bytes | None = None  # FINE_SIDE × FINE_SIDE grey levels; loaded on demand
+    words: int = 0  # distinct words read off the picture
+    sketch: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -89,24 +99,40 @@ class Duplicate:
 # ---- text --------------------------------------------------------------------
 
 
-def text_sketch(text: str) -> tuple[int, frozenset[int]]:
-    """Number of distinct words (case and ё/е folded) and the smallest of their hashes."""
-    words = set(_WORD.findall(text.casefold().replace("ё", "е")))
+def _words(text: str) -> list[str]:
+    return _WORD.findall(text.casefold().replace("ё", "е"))
+
+
+def _sketch(words: set[str]) -> tuple[int, frozenset[int]]:
     hashes = sorted(
         int.from_bytes(hashlib.blake2b(w.encode(), digest_size=4).digest(), "big") for w in words
     )
     return len(words), frozenset(hashes[:SKETCH_SIZE])
 
 
-def similarity(a: Signature, b: Signature) -> float:
-    """Share of the distinct words of two texts that both have (Jaccard), from 0 to 1."""
-    common = a.sketch & b.sketch
+def text_sketch(text: str) -> tuple[int, frozenset[int]]:
+    """Number of distinct words (case and ё/е folded) and the smallest of their hashes."""
+    return _sketch(set(_words(text)))
+
+
+def picture_sketch(text: str) -> tuple[int, frozenset[int]]:
+    """``text_sketch`` of text read off a picture, keeping only the words of letters."""
+    return _sketch({w for w in _words(text) if w.isalpha()})
+
+
+def _share(a: frozenset[int], b: frozenset[int]) -> float:
+    common = a & b
     if not common:
         return 0.0
-    union = a.sketch | b.sketch
+    union = a | b
     if len(union) <= SKETCH_SIZE:
         return len(common) / len(union)
     return sum(1 for h in sorted(union)[:SKETCH_SIZE] if h in common) / SKETCH_SIZE
+
+
+def similarity(a: Signature, b: Signature) -> float:
+    """Share of the distinct words of two texts that both have (Jaccard), from 0 to 1."""
+    return _share(a.sketch, b.sketch)
 
 
 def same_text(a: Signature, b: Signature) -> bool:
@@ -162,12 +188,20 @@ def fine_difference(a: bytes, b: bytes) -> float:
     return worst / (FINE_BLOCK * FINE_BLOCK)
 
 
+def same_picture_text(a: MediaPrint, b: MediaPrint) -> bool:
+    """Both pictures carry one long text, however they are cropped or framed."""
+    if min(a.words, b.words) < PICTURE_TEXT_WORDS:
+        return False
+    return _share(a.sketch, b.sketch) >= SAME_TEXT
+
+
 def same_media(a: MediaPrint, b: MediaPrint, *, confirm: bool = True) -> bool:
-    """The same file, or the same picture (for videos: the same cover and length).
+    """The same file, the same picture (for videos: the same cover and length), or the
+    same long text on two pictures.
 
     ``confirm=False`` stops at the coarse hash: a candidate whose fine grid is not loaded.
     """
-    if a.id == b.id:
+    if a.id == b.id or same_picture_text(a, b):
         return True
     if a.coarse is None or b.coarse is None:
         return False
@@ -191,13 +225,22 @@ def same_media(a: MediaPrint, b: MediaPrint, *, confirm: bool = True) -> bool:
 # ---- posts -------------------------------------------------------------------
 
 
-def sign(channel_id: int, msg_id: int, sample: PostSample) -> Signature:
+def sign(
+    channel_id: int, msg_id: int, sample: PostSample, read_text: TextReader | None = None
+) -> Signature:
+    """``read_text`` reads the text off still pictures; without it only their looks count."""
     words, sketch = text_sketch(sample.text)
     media: list[MediaPrint] = []
     for item in sample.media:
-        printed = picture_print(item.picture) if item.picture else None
-        coarse, fine = printed if printed is not None else (None, None)
-        media.append(MediaPrint(item.id, item.duration, coarse, fine))
+        picture = item.picture
+        printed = picture_print(picture) if picture else None
+        if picture is None or printed is None:
+            media.append(MediaPrint(item.id, item.duration))
+            continue
+        on_picture: tuple[int, frozenset[int]] = (0, frozenset())
+        if read_text is not None and item.duration is None:
+            on_picture = picture_sketch(read_text(picture))
+        media.append(MediaPrint(item.id, item.duration, *printed, *on_picture))
     return Signature(channel_id, msg_id, words, sketch, tuple(media))
 
 
@@ -226,11 +269,17 @@ class Deduper:
     """
 
     def __init__(
-        self, user: UserGateway, storage: Storage, clock: Callable[[], datetime] = _utcnow
+        self,
+        user: UserGateway,
+        storage: Storage,
+        clock: Callable[[], datetime] = _utcnow,
+        *,
+        read_text: TextReader | None = None,
     ) -> None:
         self._user = user
         self._storage = storage
         self._clock = clock
+        self._read_text = read_text
 
     async def known(self, folder_id: int) -> list[Signature]:
         """Signatures of the folder's delivered posts, fine grids left in the database."""
@@ -246,7 +295,9 @@ class Deduper:
         """The post's signature (None when unreadable) and what it duplicates, if anything."""
         try:
             sample = await self._user.post_sample(item.channel_id, list(item.msg_ids))
-            signature = await asyncio.to_thread(sign, item.channel_id, item.msg_id, sample)
+            signature = await asyncio.to_thread(
+                sign, item.channel_id, item.msg_id, sample, self._read_text
+            )
             return signature, await self._find(folder_id, signature, known)
         except SessionDead:
             raise
