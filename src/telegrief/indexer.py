@@ -15,7 +15,7 @@ from .errors import Busy
 from .models import IndexEntry, QueueItem
 from .speech import Transcriber, Untranscribable
 from .tg.protocols import SessionDead, UserGateway
-from .vision import Describer, Undescribable
+from .vision import Describer, Reading, Undescribable
 
 if TYPE_CHECKING:
     from .storage import Storage
@@ -62,8 +62,12 @@ class Indexer:
         self._retry_at: dict[int, float] = {}
         self._wake = asyncio.Event()
 
-    async def add(self, folder: str, target: int, item: QueueItem) -> bool:
-        added = await self._storage.index_add(folder, target, item, self._clock())
+    async def add(
+        self, folder: str, target: int, item: QueueItem, reading: Reading | None = None
+    ) -> bool:
+        """``reading``: its pictures, read before delivery, so they are not read again."""
+        media_text = reading.media_text if reading is not None else None
+        added = await self._storage.index_add(folder, target, item, self._clock(), media_text)
         self.wake()
         return added
 
@@ -86,7 +90,7 @@ class Indexer:
 
     async def _index(self, entry: IndexEntry) -> bool:
         last = entry.attempts >= MAX_ATTEMPTS - 1
-        describer = None if last else self._describer
+        describer = None if last or entry.pictures_read else self._describer
         transcriber = None if last else self._transcriber
         try:
             content = await self._user.post_content(
@@ -95,10 +99,11 @@ class Indexer:
                 images=describer is not None,
                 speech=transcriber is not None,
             )
-            media_text = ""
+            media_text = entry.media_text
             if content.images and describer is not None:
                 try:
-                    media_text = await describer.describe(content.images, content.text)
+                    reading = await describer.describe(content.images, content.text)
+                    media_text = reading.media_text
                     await self._media("pictures", "ok")
                 except Undescribable as exc:
                     logger.info("{}/{}: pictures skipped: {}", entry.channel_id, entry.msg_id, exc)

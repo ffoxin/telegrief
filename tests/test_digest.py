@@ -26,7 +26,8 @@ from telegrief.models import (
 from telegrief.storage import Storage
 from telegrief.targets import TargetResolver
 from telegrief.tg.protocols import SessionDead
-from tests.fakes import FakeBot, FakeUser
+from tests.fakes import FakeBot, FakeDescriber, FakeUser
+from tests.test_dedup import SCREENSHOT, jpeg, picture
 
 NOW = datetime(2026, 10, 15, 2, 0, tzinfo=UTC)
 CH_ID = -1001
@@ -62,6 +63,21 @@ class Deferred:
             await callback()
 
 
+class Spawned:
+    """Background jobs, kept until a test runs them."""
+
+    def __init__(self) -> None:
+        self.jobs: list[Callable[[], Awaitable[None]]] = []
+
+    def __call__(self, job: Callable[[], Awaitable[None]]) -> None:
+        self.jobs.append(job)
+
+    async def run_all(self) -> None:
+        jobs, self.jobs = self.jobs, []
+        for job in jobs:
+            await job()
+
+
 class Harness:
     """Service over fakes. Advance the clock between batches: sent_at is the batch key."""
 
@@ -72,6 +88,8 @@ class Harness:
         self.storage = storage
         self.clock = Clock()
         self.defer = Deferred()
+        self.spawned = Spawned()
+        self.describer = FakeDescriber()
         self.fatal: list[Exception] = []
         self.settings = Settings(
             _secrets_dir=None,
@@ -96,7 +114,8 @@ class Harness:
             defer=self.defer,
             on_fatal=self.fatal.append,
             indexer=Indexer(self.user, storage, None, clock=self.clock),
-            deduper=Deduper(self.user, storage, self.clock),
+            deduper=Deduper(self.user, storage, self.clock, describer=self.describer),
+            spawn=self.spawned,
         )
         self.service.bind()
         self.user.folders["Memes"] = [CH_ID]
@@ -631,6 +650,54 @@ async def test_refetched_duplicate_stays_dropped(h: Harness) -> None:
     await h.fetch()
     assert await h.fetch() == "✅ Memes: +0 · 0 queued"
     assert h.user.forwarded == [(CH_ID, [1])]
+
+
+async def test_next_batch_is_checked_while_the_current_one_is_read(h: Harness) -> None:
+    h.add_posts(5)
+    for msg_id in range(1, 6):
+        h.sample(msg_id, f"пост {msg_id}")
+    await h.fetch()  # posts 1, 2 go out
+    assert h.user.sample_calls == [(CH_ID, [1]), (CH_ID, [2])]
+
+    await h.spawned.run_all()  # posts 3, 4 are checked ahead
+    assert h.user.sample_calls[2:] == [(CH_ID, [3]), (CH_ID, [4])]
+
+    h.clock.advance(120)
+    await h.user.emit_read(h.target, FOOTER)
+    assert h.user.forwarded[2:] == [(CH_ID, [3]), (CH_ID, [4])]
+    assert len(h.user.sample_calls) == 4  # nothing read again
+    await h.spawned.run_all()
+    assert h.user.sample_calls[4:] == [(CH_ID, [5])]
+
+
+async def test_a_screenshot_cropped_another_way_is_dropped(h: Harness) -> None:
+    framed, cropped, other = (jpeg(picture(seed)) for seed in (11, 12, 13))
+    h.describer.texts = {framed: "fish " + SCREENSHOT, cropped: SCREENSHOT, other: "кот"}
+    h.add_posts(3)
+    for msg_id, data in enumerate((framed, cropped, other), start=1):
+        h.user.samples[(CH_ID, msg_id)] = PostSample("", (MediaSample(f"photo:{msg_id}", data),))
+    await h.fetch()
+    assert h.user.forwarded == [(CH_ID, [1]), (CH_ID, [3])]
+    assert h.bot.last(h.target)[1].splitlines()[-2] == "♻️ 1 duplicate dropped"
+    # what Claude read goes to the search index: it does not read the pictures again
+    entries = {e.msg_id: e for e in await h.storage.index_pending()}
+    assert entries[1].pictures_read and entries[1].media_text.startswith("fish")
+    assert entries[3].media_text == "кот\nописание 1 картинок"
+
+
+async def test_one_pass_of_checking_ahead_at_a_time(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    passes: list[int] = []
+
+    async def prepare(self: Deduper, folder_id: int, size: int) -> int:
+        passes.append(size)
+        await asyncio.sleep(0)
+        return 0
+
+    monkeypatch.setattr(Deduper, "prepare", prepare)
+    await asyncio.gather(*(h.service.prepare(h.fid) for _ in range(3)))
+    assert passes == [2, 2]  # the calls during the first pass make one more
 
 
 async def test_dedup_off_delivers_everything_unchecked(storage: Storage, tmp_path: Path) -> None:

@@ -111,7 +111,7 @@ class MediaSample:
     """One attachment as duplicate detection sees it."""
 
     id: str  # Telegram's file id: the same for a forward or a re-send without upload
-    picture: bytes | None = None  # a small rendition: the photo, or the cover of a video
+    picture: bytes | None = None  # the photo, large enough to read, or a video's cover
     duration: int | None = None  # whole seconds, for video and audio
 
 
@@ -221,6 +221,7 @@ class IndexEntry:
     state: IndexState = IndexState.PENDING
     attempts: int = 0
     error: str | None = None
+    pictures_read: bool = False  # media_text came with the post, read before delivery
 
     @property
     def msg_id(self) -> int:

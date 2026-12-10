@@ -1,6 +1,8 @@
+import asyncio
 import io
 import random
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,21 +11,29 @@ from PIL import Image, ImageDraw, ImageFont
 
 from telegrief.dedup import (
     FINE_SIDE,
+    Checked,
     Deduper,
     MediaPrint,
     Signature,
     fine_difference,
     match,
     picture_print,
+    picture_sketch,
+    picture_type,
     same_media,
+    same_picture_text,
     same_text,
     sign,
     similarity,
+    stills,
     text_sketch,
+    with_texts,
 )
+from telegrief.errors import Busy
 from telegrief.models import FolderConfig, MediaSample, PostSample, QueueItem
 from telegrief.storage import Storage
-from tests.fakes import FakeUser
+from telegrief.vision import Reading
+from tests.fakes import FakeDescriber, FakeUser
 
 NOW = datetime(2026, 10, 15, 2, 0, tzinfo=UTC)
 CH = -1001
@@ -150,6 +160,47 @@ def test_similarity_of_long_texts_is_estimated_from_the_sketch() -> None:
     assert similarity(a, text_sig(" ".join(f"другое{i}" for i in range(400)))) == 0
 
 
+# ---- text on pictures ------------------------------------------------------------
+
+SCREENSHOT = (
+    "annkei_web А я продолжу пропаганду хороших новостей и человечных поступков. "
+    "Доктор химических наук Людмила Кочева и её команда обнаружили, что целлюлоза из "
+    "стеблей борщевика способна связывать радиоактивный уран-238. Что это значит? "
+    "Растение, с которым годами борются по всей стране, может стать доступным сырьём "
+    "для очистки загрязнённой воды, одновременно сокращая распространение самого "
+    "растения. ♡ O38k 128 443 125"
+)
+
+
+def with_text(media: MediaPrint, text: str) -> MediaPrint:
+    words, sketch = picture_sketch(text)
+    return replace(media, words=words, sketch=sketch)
+
+
+def test_picture_sketch_keeps_only_words_of_letters() -> None:
+    # OCR reads an icon by a counter as junk like "O38k"; nicknames vary between copies
+    assert picture_sketch("Уран-238 ♡ O38k 128 eina_grally БОРЩЕВИК") == text_sketch(
+        "уран борщевик"
+    )
+
+
+def test_one_screenshot_cropped_another_way_is_the_same_picture() -> None:
+    framed = with_text(printed(jpeg(picture(11)), "a"), "fish alexfish001 " + SCREENSHOT)
+    cropped = with_text(printed(jpeg(picture(12)), "b"), SCREENSHOT.replace("O38k", "Q38kk"))
+    assert not same_media(replace(framed, words=0), replace(cropped, words=0))  # looks differ
+    assert same_picture_text(framed, cropped)
+    assert same_media(framed, cropped, confirm=False)
+    assert same_media(framed, cropped)
+
+
+def test_pictures_with_short_or_different_texts_differ() -> None:
+    a, b = printed(jpeg(picture(11)), "a"), printed(jpeg(picture(12)), "b")
+    caption = "когда пришёл домой, а там кот"  # one meme caption over two pictures
+    assert not same_media(with_text(a, caption), with_text(b, caption))
+    assert not same_media(with_text(a, SCREENSHOT), with_text(b, NEWS + " " + OTHER))
+    assert not same_media(with_text(a, SCREENSHOT), b)  # nothing read off one of them
+
+
 # ---- posts ---------------------------------------------------------------------
 
 A = printed(jpeg(picture(11), side=320), "photo:1")
@@ -167,6 +218,7 @@ def test_media_post_repeats_when_every_attachment_was_in_one_post() -> None:
     assert match(post(A_COPY, B), post(A)) is None  # the album brings something new
     assert match(post(A_COPY), post(B)) is None
     assert match(post(A_COPY), post()) is None
+    assert match(post(with_text(A, SCREENSHOT)), post(with_text(B, SCREENSHOT))) == "media"
 
 
 def test_captions_do_not_matter_unless_both_are_long_and_different() -> None:
@@ -198,6 +250,36 @@ def test_sign_prints_pictures_and_keeps_unreadable_media_by_id() -> None:
     assert first.coarse is not None and first.fine is not None and len(first.fine) == 1024
     assert second == MediaPrint("document:2", 30)
     assert third == MediaPrint("photo:3")
+    assert first.words == 0  # nothing to read the text with
+
+
+def png(image: Image.Image) -> bytes:
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def test_text_read_off_the_pictures_goes_to_their_positions() -> None:
+    photo, cover, drawing = jpeg(picture(11)), jpeg(picture(12), side=320), png(picture(13))
+    sample = PostSample(
+        "",
+        (
+            MediaSample("photo:1", photo),
+            MediaSample("document:2", cover, 30),  # a video goes by its cover and length
+            MediaSample("photo:3", b"broken"),
+            MediaSample("document:4", drawing),
+        ),
+    )
+    signature = sign(CH, 5, sample)
+    assert stills(signature) == [0, 3]
+    read = with_texts(signature, {0: SCREENSHOT, 3: ""})
+    assert (read.media[0].words, read.media[0].sketch) == picture_sketch(SCREENSHOT)
+    assert read.media[1:] == signature.media[1:]
+    assert [picture_type(d) for d in (photo, drawing, b"broken")] == [
+        "image/jpeg",
+        "image/png",
+        None,
+    ]
 
 
 # ---- Deduper over the database ---------------------------------------------------
@@ -227,14 +309,16 @@ def item(folder_id: int, msg_id: int) -> QueueItem:
 
 async def test_signatures_round_trip_without_fine_grids(storage: Storage) -> None:
     folder = await storage.create_folder("Memes", FolderConfig(), NOW)
-    signature = post(A, MediaPrint("document:9", 12), text=NEWS, msg_id=7)
+    screenshot = with_text(B, SCREENSHOT)
+    signature = post(A, MediaPrint("document:9", 12), screenshot, text=NEWS, msg_id=7)
     await storage.save_signature(folder.id, signature, NOW)
     await storage.save_signature(folder.id, signature, NOW)  # saving twice replaces
     (loaded,) = await storage.signatures(folder.id)
     assert loaded.media[0] == MediaPrint("photo:1", None, A.coarse)
     assert loaded.media[1] == MediaPrint("document:9", 12)
+    assert loaded.media[2] == replace(screenshot, fine=None)
     assert (loaded.words, loaded.sketch) == (signature.words, signature.sketch)
-    assert await storage.fine_prints(folder.id, CH, 7) == {0: A.fine}
+    assert await storage.fine_prints(folder.id, CH, 7) == {0: A.fine, 2: B.fine}
     await storage.delete_folder(folder.id)
     assert await storage.signatures(folder.id) == []
 
@@ -252,21 +336,118 @@ async def test_deduper_finds_a_copy_delivered_earlier(storage: Storage) -> None:
     )
 
     known = await deduper.known(folder.id)
-    first, duplicate = await deduper.check(folder.id, item(folder.id, 1), known)
-    assert first is not None and duplicate is None
-    await deduper.remember(folder.id, first, known)
+    first = await deduper.check(folder.id, item(folder.id, 1), known)
+    assert first.signature is not None and first.duplicate is None
+    await deduper.remember(folder.id, first.signature, known)
 
     # a later batch: the grids come from the database
     known = await deduper.known(folder.id)
     assert known[0].media[0].fine is None
-    _, duplicate = await deduper.check(folder.id, item(folder.id, 2), known)
+    duplicate = (await deduper.check(folder.id, item(folder.id, 2), known)).duplicate
     assert duplicate is not None
     assert (duplicate.of.msg_id, duplicate.by) == (1, "media")
-    recaptioned, duplicate = await deduper.check(folder.id, item(folder.id, 3), known)
-    assert recaptioned is not None and duplicate is None
+    recaptioned = await deduper.check(folder.id, item(folder.id, 3), known)
+    assert recaptioned.signature is not None and recaptioned.duplicate is None
 
 
-async def test_deduper_lets_an_unreadable_post_through(storage: Storage) -> None:
+class Screenshots:
+    """Three posts of one picture each: one screenshot framed, the same cropped, another."""
+
+    def __init__(self) -> None:
+        self.framed, self.cropped, self.other = (jpeg(picture(seed)) for seed in (11, 12, 13))
+        self.user = FakeUser()
+        self.describer = FakeDescriber(
+            {
+                self.framed: "fish @alexfish001 " + SCREENSHOT,
+                self.cropped: SCREENSHOT.replace("O38k", "3.9K"),
+                self.other: NEWS,
+            }
+        )
+        for msg_id, data in enumerate((self.framed, self.cropped, self.other), start=1):
+            self.user.samples[(CH, msg_id)] = PostSample(
+                "", (MediaSample(f"photo:{msg_id}", data),)
+            )
+
+
+async def test_deduper_finds_a_screenshot_cropped_another_way(storage: Storage) -> None:
     folder = await storage.create_folder("Memes", FolderConfig(), NOW)
-    deduper = Deduper(FakeUser(), storage, lambda: NOW)
-    assert await deduper.check(folder.id, item(folder.id, 1), []) == (None, None)
+    s = Screenshots()
+    deduper = Deduper(s.user, storage, lambda: NOW, describer=s.describer)
+
+    first = await deduper.check(folder.id, item(folder.id, 1), [])
+    assert first.signature is not None and first.signature.media[0].words >= 20
+    assert first.reading is not None and first.reading.texts[0].startswith("fish")
+    await deduper.remember(folder.id, first.signature, [])
+
+    known = await deduper.known(folder.id)  # the text comes from the database
+    cropped = await deduper.check(folder.id, item(folder.id, 2), known)
+    assert cropped.duplicate is not None and cropped.duplicate.of.msg_id == 1
+    other = await deduper.check(folder.id, item(folder.id, 3), known)
+    assert other.duplicate is None
+    assert s.describer.calls == [(1, ""), (1, ""), (1, "")]
+
+
+async def test_a_copy_by_its_looks_is_not_read(storage: Storage) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    user, describer = FakeUser(), FakeDescriber()
+    deduper = Deduper(user, storage, lambda: NOW, describer=describer)
+    user.samples[(CH, 1)] = PostSample("", (MediaSample("photo:1", jpeg(picture(11))),))
+    user.samples[(CH, 2)] = PostSample("", (MediaSample("photo:2", jpeg(picture(11), 50)),))
+    known: list[Signature] = []
+    first = await deduper.check(folder.id, item(folder.id, 1), known)
+    assert first.signature is not None
+    await deduper.remember(folder.id, first.signature, known)
+
+    copy = await deduper.check(folder.id, item(folder.id, 2), known)
+
+    assert copy.duplicate is not None and copy.reading is None
+    assert len(describer.calls) == 1  # only the first one
+
+
+async def test_a_post_is_signed_once_however_often_it_is_checked(storage: Storage) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    s = Screenshots()
+    deduper = Deduper(s.user, storage, lambda: NOW, describer=s.describer)
+    queued = item(folder.id, 1)
+
+    first, second = await asyncio.gather(
+        deduper.check(folder.id, queued, []), deduper.check(folder.id, queued, [])
+    )
+    third = await deduper.check(folder.id, queued, [])
+
+    assert first == second == third
+    assert s.user.sample_calls == [(CH, [1])] and len(s.describer.calls) == 1
+
+
+async def test_without_a_reading_the_looks_still_count(storage: Storage) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    s = Screenshots()
+    s.describer.error = Busy("slow down")
+    deduper = Deduper(s.user, storage, lambda: NOW, describer=s.describer)
+    busy = await deduper.check(folder.id, item(folder.id, 1), [])
+    assert busy.signature is not None and busy.signature.media[0].coarse is not None
+    assert busy.signature.media[0].words == 0 and busy.reading is None
+
+    # a reading that does not say which text is on which picture goes to the index only
+    s.describer.error = None
+    s.describer.texts = {}
+    miscounted = Reading(("one", "two"), "два текста на одной картинке")
+
+    async def describe(images: object, text: str) -> Reading:
+        return miscounted
+
+    s.describer.describe = describe  # type: ignore[method-assign]
+    checked = await deduper.check(folder.id, item(folder.id, 2), [])
+    assert checked.signature is not None and checked.signature.media[0].words == 0
+    assert checked.reading == miscounted
+
+
+async def test_deduper_lets_an_unreadable_post_through_and_tries_it_again(
+    storage: Storage,
+) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    user = FakeUser()
+    deduper = Deduper(user, storage, lambda: NOW)
+    assert await deduper.check(folder.id, item(folder.id, 1), []) == Checked(None)
+    assert await deduper.check(folder.id, item(folder.id, 1), []) == Checked(None)
+    assert len(user.sample_calls) == 2

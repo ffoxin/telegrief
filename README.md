@@ -115,12 +115,21 @@ best-scored one is the one you see. The footer of the batch says how many were
 dropped (`♻️ 2 duplicates dropped`) and `/dups` lists them next to the posts
 they repeat. Each folder is compared with its own digest only.
 
+The comparing is done ahead: as soon as a batch is sent, while you read it,
+the posts next in the queue are downloaded, read and compared until there are
+enough new ones for the next batch; a fetch or a change of scoring starts that
+again. So the next batch goes out without waiting. A post that got ahead of
+the prepared ones (a fresh, better-scored one) is checked when its batch goes.
+
 - **A post with media** is a repeat when every picture or video of it was in
   one delivered post. Two attachments are the same when Telegram's file is
   (a forward, a re-send), or when they look the same: the picture itself, or
   for a video its cover and length. A recompressed or resized copy matches;
   a cropped or watermarked one usually does not, and neither does the same meme
-  template with another caption. The caption is ignored, unless both posts
+  template with another caption. Two pictures also match when they carry the
+  same long text, 20 words or more with four fifths of them in common, however
+  they are cropped or framed: one screenshot of a post, reposted with or
+  without someone's header around it. The caption is ignored, unless both posts
   carry a long text (15 words or more) and the texts differ: one cover picture
   over two different stories is two posts.
 - **A post without media** is a repeat when its text is: the same words,
@@ -128,9 +137,15 @@ they repeat. Each folder is compared with its own digest only.
   them, which is a copied text with another channel's signature under it.
 
 The check errs on the side of delivering: a post it cannot read or compare
-goes out. It looks at the small renditions Telegram keeps of every picture,
-nothing is sent to an outside service. Posts delivered before the check
-existed are not compared with. `/folder <name> dedup=off` turns it off.
+goes out. It looks at the renditions Telegram keeps of every picture, large
+enough to read. The text on pictures is read by Claude, when
+`ANTHROPIC_API_KEY` is set, and only for pictures that match nothing by their
+looks; that reading is the one the [search index](#search) keeps, so a
+delivered picture is read once. When Claude fails to read them (a rejected
+request, an answer that is not a reading, the API down; not a rate limit or a
+refusal of one post), the infrastructure bot tells you (`ALERT_BOT_TOKEN`). Videos are not read. Posts delivered before the
+check existed are not compared with, nor is the text on pictures delivered
+before it was read. `/folder <name> dedup=off` turns it off.
 
 ## Search
 
@@ -140,7 +155,8 @@ and two optional parts:
 
 - **Pictures**, when `ANTHROPIC_API_KEY` is set: what Claude reads off them,
   the text on them and a sentence or two about what they show. Every picture
-  of an album is read.
+  of an album is read. Pictures that duplicate detection already read before
+  delivery are not read again.
 - **Speech**, when `GROQ_API_KEY` is set: what Groq's Whisper hears in videos,
   round videos, voice messages and audio files. ffmpeg cuts out the first
   2 minutes of sound; files over 50 MB, GIFs and muted videos are skipped.
@@ -197,7 +213,11 @@ times in replies), `AUTO_NEXT_MIN_INTERVAL_S` (120), `AUTO_NEXT_READ_FRACTION`
 automatically), `MAX_COPY_MB` (200), `ANTHROPIC_API_KEY`
 (unset or empty: pictures are not indexed), `INDEX_MODEL` (`claude-haiku-5-5`),
 `GROQ_API_KEY` (unset or empty: speech is not indexed), `STT_MODEL`
-(`whisper-large-v3`), `METRICS_FILE` (unset: no metrics), `ADMIN_PORT` (unset: no admin page),
+(`whisper-large-v3`), `ALERT_BOT_TOKEN` (a separate bot, such as your
+infrastructure alerts bot, that tells you when Claude fails to read pictures,
+at most once per 6 hours for one kind of error; you must have started a chat
+with it; unset: telegrief's own bot tells you), `METRICS_FILE` (unset: no
+metrics), `ADMIN_PORT` (unset: no admin page),
 `DATA_DIR` (`/app/data`), `LOG_LEVEL`
 (INFO). Everything per folder is set with `/folder` and stored in the SQLite
 database under `DATA_DIR`.

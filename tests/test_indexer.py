@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,8 +10,8 @@ from telegrief.models import Image, IndexState, PostContent, QueueItem
 from telegrief.speech import Untranscribable
 from telegrief.storage import Storage
 from telegrief.tg.protocols import SessionDead
-from telegrief.vision import Undescribable
-from tests.fakes import FakeUser
+from telegrief.vision import Reading, Undescribable
+from tests.fakes import FakeDescriber, FakeUser
 
 NOW = datetime(2026, 10, 15, 2, 0, tzinfo=UTC)
 CH_ID = -1001
@@ -24,18 +24,6 @@ async def storage(tmp_path: Path) -> AsyncIterator[Storage]:
     s = await Storage.open(tmp_path / "t.db")
     yield s
     await s.close()
-
-
-class FakeDescriber:
-    def __init__(self) -> None:
-        self.calls: list[tuple[int, str]] = []
-        self.error: Exception | None = None
-
-    async def describe(self, images: Sequence[Image], text: str) -> str:
-        self.calls.append((len(images), text))
-        if self.error is not None:
-            raise self.error
-        return f"описание {len(images)} картинок"
 
 
 class FakeTranscriber:
@@ -70,7 +58,12 @@ class Harness:
         )
 
     async def add(
-        self, msg_id: int, text: str, *images: Image, speech: tuple[bytes, ...] = ()
+        self,
+        msg_id: int,
+        text: str,
+        *images: Image,
+        speech: tuple[bytes, ...] = (),
+        reading: Reading | None = None,
     ) -> None:
         self.user.contents[(CH_ID, msg_id)] = PostContent(text=text, images=images, speech=speech)
         item = QueueItem(
@@ -86,7 +79,7 @@ class Harness:
             queued_at=NOW,
             sent_msg_id=msg_id + 50,
         )
-        assert await self.indexer.add("Memes", TARGET, item)
+        assert await self.indexer.add("Memes", TARGET, item, reading)
 
     async def found(self, *words: str) -> list[int]:
         entries, _ = await self.storage.index_search([fold(w) for w in words], 10)
@@ -115,6 +108,16 @@ async def test_text_and_pictures_become_searchable(storage: Storage) -> None:
         IndexState.DONE: 2,
         IndexState.FAILED: 0,
     }
+
+
+async def test_pictures_read_before_delivery_are_not_read_again(storage: Storage) -> None:
+    h = Harness(storage)
+    await h.add(1, "Подпись", JPEG, speech=(b"one",), reading=Reading(("НАДПИСЬ",), "Кот"))
+    assert await h.indexer.drain() == 1
+    assert h.describer.calls == [] and h.transcriber.calls == [b"one"]
+    assert await h.found("надпись", "кот", "подпись") == [1]
+    (entry,) = (await storage.index_search(["надпись"], 1))[0]
+    assert (entry.media_text, entry.speech_text) == ("НАДПИСЬ\nКот", "сказано one")
 
 
 async def test_same_post_is_indexed_once(storage: Storage) -> None:

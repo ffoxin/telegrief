@@ -49,12 +49,13 @@ from .protocols import (
 PREVIEW_CHARS = 80
 CAPTION_LIMIT = 1024
 FLOOD_SLEEP_THRESHOLD = 120
-# Search index: photos are read at the smallest size that keeps text legible, image
-# files only when small, and the sound of a video or audio file only when the file is.
+# Search index and duplicate detection: photos are read at the smallest size that keeps
+# text legible, image files only when small, and the sound of a video or audio file only
+# when the file is.
 PHOTO_MIN_SIDE = 1200
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_SPEECH_BYTES = 50 * 1024 * 1024
-# Duplicate detection compares small pictures: Telegram's 320 px rendition is plenty.
+# Duplicate detection compares a video's cover or a big file's thumbnail: 320 px will do.
 SAMPLE_MIN_SIDE = 320
 IMAGE_MIMES: dict[str, ImageType] = {
     "image/jpeg": "image/jpeg",
@@ -546,11 +547,14 @@ class TelethonUser:
         return PostSample(text=text, media=tuple(media))
 
     async def _media_sample(self, msg: Any, channel_id: int) -> MediaSample | None:
-        """The attachment's file id and a small picture of it; None when there is none."""
+        """The attachment's file id and a picture of it; None when there is none.
+
+        A picture is taken large enough to read its text, a video's cover small.
+        """
         if msg.media is None or isinstance(msg.media, types.MessageMediaWebPage):
             return None
         if msg.photo is not None:
-            size = pick_photo_size(msg.photo.sizes, SAMPLE_MIN_SIDE)
+            size = pick_photo_size(msg.photo.sizes)
             data = await self._client.download_media(msg, bytes, thumb=size)
             return MediaSample(f"photo:{msg.photo.id}", data or None)
         document = msg.document
@@ -558,11 +562,10 @@ class TelethonUser:
             # a poll, a location, ...: nothing to compare, so the id is the post's own
             return MediaSample(f"other:{channel_id}:{msg.id}")
         data = None
-        size = pick_photo_size(document.thumbs or (), SAMPLE_MIN_SIDE)
-        if size is not None:
-            data = await self._client.download_media(msg, bytes, thumb=size)
-        elif document.mime_type in IMAGE_MIMES and int(document.size or 0) <= MAX_IMAGE_BYTES:
+        if document.mime_type in IMAGE_MIMES and int(document.size or 0) <= MAX_IMAGE_BYTES:
             data = await self._client.download_media(msg, bytes)
+        elif (size := pick_photo_size(document.thumbs or (), SAMPLE_MIN_SIDE)) is not None:
+            data = await self._client.download_media(msg, bytes, thumb=size)
         return MediaSample(f"document:{document.id}", data or None, media_seconds(document))
 
     # ---- read tracking -------------------------------------------------------

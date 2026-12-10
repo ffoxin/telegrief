@@ -24,6 +24,7 @@ services:
       - bot_token
       - anthropic_api_key
       - groq_api_key
+      # - alert_bot_token
     volumes:
       - ./.data:/app/data
       # - ../node-monitor/textfile:/app/metrics
@@ -59,3 +60,7 @@ secrets:
     file: ./secrets/anthropic_api_key.txt
   groq_api_key:
     file: ./secrets/groq_api_key.txt
+  # A separate bot (your infrastructure alerts bot) that tells you when Claude fails to
+  # read pictures. Without it telegrief's own bot does.
+  # alert_bot_token:
+  #   file: ./secrets/alert_bot_token.txt

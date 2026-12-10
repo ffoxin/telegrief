@@ -26,16 +26,27 @@ from .tg.protocols import (
     TargetUnavailable,
     UserGateway,
 )
+from .vision import Reading
 
 if TYPE_CHECKING:
     from .storage import Storage
 
 Deferrer = Callable[[float, Callable[[], Awaitable[None]]], None]
+Spawner = Callable[[Callable[[], Awaitable[None]]], None]
 
 
 def _asyncio_defer(delay: float, callback: Callable[[], Awaitable[None]]) -> None:
     loop = asyncio.get_running_loop()
     loop.call_later(delay, lambda: asyncio.ensure_future(callback()))
+
+
+_background: set[asyncio.Future[None]] = set()
+
+
+def _asyncio_spawn(job: Callable[[], Awaitable[None]]) -> None:
+    task = asyncio.ensure_future(job())
+    _background.add(task)  # the loop keeps only a weak reference to a running task
+    task.add_done_callback(_background.discard)
 
 
 def _utcnow() -> datetime:
@@ -47,7 +58,8 @@ class DigestService:
 
     One lock per folder serialises fetch, send_batch and rescore. ``fetch`` sends the first
     batch from inside its lock through ``_send_batch``; everything else goes through
-    ``send_batch``.
+    ``send_batch``. The next batch's posts are checked for duplicates in the background,
+    outside the lock (``prepare``), after a batch, a fetch or a rescore.
     """
 
     def __init__(
@@ -65,9 +77,13 @@ class DigestService:
         on_fatal: Callable[[Exception], None] | None = None,
         indexer: Indexer | None = None,
         deduper: Deduper | None = None,
+        spawn: Spawner = _asyncio_spawn,
     ) -> None:
         self._indexer = indexer
         self._deduper = deduper
+        self._spawn = spawn
+        self._preparing: set[int] = set()
+        self._prepare_again: set[int] = set()
         self._user = user
         self._bot = bot
         self._storage = storage
@@ -167,6 +183,8 @@ class DigestService:
             await self._storage.update_folder_state(folder)
             await self._post_note(folder, target, added, pending)
             await self._kick(folder, target, now)
+            if added:
+                self.prepare_soon(folder.id)
         except SessionDead as exc:
             message = f"💀 {folder.name}: user session dead, run `telegrief login`: {exc}"
             await self._bot.send_owner(message)
@@ -314,12 +332,14 @@ class DigestService:
                 break
             for item in items:
                 signature: Signature | None = None
+                reading: Reading | None = None
                 if self._deduper is not None and known is not None:
-                    signature, duplicate = await self._deduper.check(folder.id, item, known)
-                    if duplicate is not None:
-                        await self._drop_duplicate(folder, item, duplicate, now)
+                    checked = await self._deduper.check(folder.id, item, known)
+                    if checked.duplicate is not None:
+                        await self._drop_duplicate(folder, item, checked.duplicate, now)
                         duplicates += 1
                         continue
+                    signature, reading = checked.signature, checked.reading
                 attempted.append(item)
                 channel = channels.get(item.channel_id)
                 if channel is None:
@@ -345,7 +365,7 @@ class DigestService:
                     delivery=str(item.delivery) if item.delivery is not None else "failed",
                 )
                 if item.state == ItemState.SENT:
-                    await self._index(folder, target, item)
+                    await self._index(folder, target, item, reading)
                     if self._deduper is not None and known is not None and signature is not None:
                         await self._deduper.remember(folder.id, signature, known)
         if not attempted and not duplicates:
@@ -371,7 +391,41 @@ class DigestService:
                 folder=folder.name,
                 trigger="manual" if manual else "auto",
             )
+        if pending:
+            self.prepare_soon(folder.id)
         return len(attempted)
+
+    def prepare_soon(self, folder_id: int) -> None:
+        """Check the folder's next batch for duplicates in the background."""
+        if self._deduper is not None:
+            self._spawn(lambda: self.prepare(folder_id))
+
+    async def prepare(self, folder_id: int) -> None:
+        """Check the next batch's posts ahead, so it goes out without waiting; never raises.
+
+        One pass per folder at a time: a call during a pass makes it run once more.
+        """
+        if self._deduper is None:
+            return
+        if folder_id in self._preparing:
+            self._prepare_again.add(folder_id)
+            return
+        self._preparing.add(folder_id)
+        try:
+            while True:
+                self._prepare_again.discard(folder_id)
+                folder = await self._storage.get_folder(folder_id)
+                if folder is None or not folder.config.dedup:
+                    return
+                await self._deduper.prepare(folder.id, folder.config.batch_size)
+                if folder_id not in self._prepare_again:
+                    return
+        except SessionDead as exc:
+            logger.warning("folder {}: next batch not prepared: {}", folder_id, exc)
+        except Exception:
+            logger.exception("folder {}: next batch not prepared", folder_id)
+        finally:
+            self._preparing.discard(folder_id)
 
     async def _drop_duplicate(
         self, folder: Folder, item: QueueItem, duplicate: Duplicate, now: datetime
@@ -391,12 +445,14 @@ class DigestService:
             duplicate.of.msg_id,
         )
 
-    async def _index(self, folder: Folder, target: int, item: QueueItem) -> None:
+    async def _index(
+        self, folder: Folder, target: int, item: QueueItem, reading: Reading | None
+    ) -> None:
         """Hand a delivered post to the search index; never fails the batch."""
         if self._indexer is None:
             return
         try:
-            await self._indexer.add(folder.name, target, item)
+            await self._indexer.add(folder.name, target, item, reading)
         except Exception:
             logger.exception(
                 "folder {}: {}/{} not queued for indexing",
@@ -502,6 +558,7 @@ class DigestService:
                 await self._bot.send_owner(f"❌ {folder.name}: digest channel unusable: {exc}")
                 continue
             await self.on_read(target, marker)
+            self.prepare_soon(folder.id)
 
     # ---- config changes ------------------------------------------------------
 
@@ -523,4 +580,5 @@ class DigestService:
                     )
                 )
             await self._storage.update_scores(folder.id, scores)
-            return len(scores)
+        self.prepare_soon(folder_id)
+        return len(scores)

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from .admin import Admin
+from .alerts import AlertingDescriber, Alerts
 from .collector import Collector
 from .commands import ABOUT, CommandHandler, menu
 from .config import Settings
@@ -123,13 +124,14 @@ def build_app(
     collector = Collector(user, storage)
     targets = TargetResolver(user, storage, bot.username)
     deliverer = Deliverer(user, bot, settings.max_copy_bytes)
+    alerts = Alerts(bot, user.me_id, settings.alert_bot_token)
     describer = (
-        ClaudeDescriber(settings.anthropic_api_key, settings.index_model)
+        AlertingDescriber(ClaudeDescriber(settings.anthropic_api_key, settings.index_model), alerts)
         if settings.anthropic_api_key
         else None
     )
     if describer is None:
-        logger.info("no ANTHROPIC_API_KEY: pictures are not indexed")
+        logger.info("no ANTHROPIC_API_KEY: pictures are not indexed nor compared by their text")
     transcriber = (
         GroqTranscriber(settings.groq_api_key, settings.stt_model)
         if settings.groq_api_key
@@ -149,7 +151,7 @@ def build_app(
         clock=_utcnow,
         on_fatal=on_fatal,
         indexer=indexer,
-        deduper=Deduper(user, storage),
+        deduper=Deduper(user, storage, describer=describer),
     )
     commands = CommandHandler(
         service, user, storage, collector, targets, ZoneInfo(settings.tz), _utcnow, indexer
