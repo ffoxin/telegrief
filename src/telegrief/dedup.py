@@ -423,11 +423,13 @@ class Deduper:
         except Exception as exc:  # rate limit, refusal, network: the index reads them later
             logger.info("{}: pictures not read: {}", where, exc)
             return _Signed(signature)
-        if len(reading.texts) != len(positions):
-            logger.info("{}: {} texts for {} pictures", where, len(reading.texts), len(positions))
+        texts = reading.texts
+        if len(positions) == 1:
+            texts = ("\n".join(texts),)  # the pieces of text on it may come apart
+        if len(texts) != len(positions):
+            logger.info("{}: {} texts for {} pictures", where, len(texts), len(positions))
             return _Signed(signature, reading)
-        texts = dict(zip(positions, reading.texts, strict=True))
-        return _Signed(with_texts(signature, texts), reading)
+        return _Signed(with_texts(signature, dict(zip(positions, texts, strict=True))), reading)
 
     async def _find(
         self, folder_id: int, signature: Signature, known: list[Signature]

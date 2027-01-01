@@ -428,18 +428,28 @@ async def test_without_a_reading_the_looks_still_count(storage: Storage) -> None
     assert busy.signature is not None and busy.signature.media[0].coarse is not None
     assert busy.signature.media[0].words == 0 and busy.reading is None
 
-    # a reading that does not say which text is on which picture goes to the index only
-    s.describer.error = None
-    s.describer.texts = {}
-    miscounted = Reading(("one", "two"), "два текста на одной картинке")
+
+async def test_pieces_of_text_belong_to_the_only_picture(storage: Storage) -> None:
+    folder = await storage.create_folder("Memes", FolderConfig(), NOW)
+    s = Screenshots()
+    album = tuple(MediaSample(f"photo:{i}", jpeg(picture(i))) for i in (14, 15))
+    s.user.samples[(CH, 4)] = PostSample("", album)
+    deduper = Deduper(s.user, storage, lambda: NOW, describer=s.describer)
+    half = SCREENSHOT.index(" ", len(SCREENSHOT) // 2)
+    pieces = Reading((SCREENSHOT[:half], SCREENSHOT[half:], "кот"), "три текста")
 
     async def describe(images: object, text: str) -> Reading:
-        return miscounted
+        return pieces
 
     s.describer.describe = describe  # type: ignore[method-assign]
-    checked = await deduper.check(folder.id, item(folder.id, 2), [])
-    assert checked.signature is not None and checked.signature.media[0].words == 0
-    assert checked.reading == miscounted
+    one = await deduper.check(folder.id, item(folder.id, 2), [])
+    assert one.signature is not None and one.reading == pieces
+    assert one.signature.media[0].words == picture_sketch(SCREENSHOT + " кот")[0]
+
+    # of several pictures it is not known which has which: the index only gets the reading
+    several = await deduper.check(folder.id, item(folder.id, 4), [])
+    assert several.signature is not None and several.reading == pieces
+    assert [m.words for m in several.signature.media] == [0, 0]
 
 
 async def test_deduper_lets_an_unreadable_post_through_and_tries_it_again(
