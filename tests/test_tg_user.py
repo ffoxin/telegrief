@@ -3,10 +3,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from telethon import TelegramClient
 from telethon.tl import types
 
 from telegrief.config import normalize_title
-from telegrief.models import MediaSample
+from telegrief.models import Image, MediaSample
 from telegrief.tg.protocols import PING_TEXT, FolderNotFound
 from telegrief.tg.user import (
     TelethonUser,
@@ -205,8 +206,8 @@ def _size(kind: str, side: int) -> types.PhotoSize:
 def test_pick_photo_size_prefers_the_smallest_legible_one() -> None:
     stripped = types.PhotoStrippedSize(type="i", bytes=b"x")
     sizes = [stripped, _size("w", 2560), _size("m", 320), _size("y", 1280), _size("x", 800)]
-    assert pick_photo_size(sizes).type == "y"
-    assert pick_photo_size(sizes[2:3] + sizes[4:]).type == "x"  # nothing large: the largest
+    assert pick_photo_size(sizes) == "y"
+    assert pick_photo_size(sizes[2:3] + sizes[4:]) == "x"  # nothing large: the largest
     assert pick_photo_size([stripped]) is None
 
 
@@ -274,7 +275,10 @@ async def test_post_content_cuts_speech_from_the_file_telethon_saved(
 
 
 class FakeThumbClient:
-    """download_media returns bytes naming the message and the requested rendition."""
+    """download_media returns bytes naming the message and the rendition Telethon picks.
+
+    The picking is Telethon's own: it answers None to a size it does not take.
+    """
 
     def __init__(self, messages: list[SimpleNamespace]) -> None:
         self.messages = messages
@@ -284,12 +288,19 @@ class FakeThumbClient:
 
     async def download_media(
         self, msg: SimpleNamespace, file: object, thumb: object = None
-    ) -> bytes:
+    ) -> bytes | None:
         assert file is bytes
-        return f"{msg.id}:{getattr(thumb, 'type', 'full')}".encode()
+        if msg.photo is None and thumb is None:
+            return f"{msg.id}:full".encode()
+        sizes = msg.photo.sizes if msg.photo is not None else msg.document.thumbs
+        size = TelegramClient._get_thumb(sizes, thumb)
+        return f"{msg.id}:{size.type}".encode() if size is not None else None
 
 
-def _size(kind: str, side: int) -> types.PhotoSize:
+def _size(kind: str, side: int) -> types.PhotoSize | types.PhotoSizeProgressive:
+    """As Telegram sends them: the large renditions are progressive JPEGs."""
+    if side >= 800:
+        return types.PhotoSizeProgressive(type=kind, w=side, h=side // 2, sizes=[side, side * 10])
     return types.PhotoSize(type=kind, w=side, h=side // 2, size=side * 10)
 
 
@@ -328,3 +339,13 @@ async def test_post_sample_takes_a_picture_of_every_attachment(tmp_path: Path) -
         MediaSample("document:40", None),
         MediaSample("other:-1001:6", None),
     )
+
+
+async def test_post_content_reads_photos_at_a_legible_size(tmp_path: Path) -> None:
+    photo = SimpleNamespace(id=10, sizes=[_size("m", 320), _size("x", 800), _size("y", 1280)])
+    messages = [
+        SimpleNamespace(id=1, message="Кот", media=object(), photo=photo, document=None),
+    ]
+    user = TelethonUser(FakeThumbClient(messages), me_id=1, tmp_dir=tmp_path)  # type: ignore[arg-type]
+    content = await user.post_content(-1001, [1], images=True, speech=False)
+    assert content.images == (Image(b"1:y", "image/jpeg"),)

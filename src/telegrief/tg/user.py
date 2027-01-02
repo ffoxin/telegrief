@@ -203,15 +203,19 @@ def raw_post_from_message(msg: Any, channel_id: int) -> RawPost | None:
     )
 
 
-def pick_photo_size(sizes: Iterable[Any], min_side: int = PHOTO_MIN_SIDE) -> Any:
-    """Smallest size with a side of ``min_side`` or more, else the largest; None if none."""
+def pick_photo_size(sizes: Iterable[Any], min_side: int = PHOTO_MIN_SIDE) -> str | None:
+    """Type of the smallest size with a side of ``min_side`` or more, else of the largest.
+
+    The type and not the size itself: Telethon downloads nothing, without an error, when
+    handed a PhotoSizeProgressive, which is what large renditions are. None if no size.
+    """
     sized = sorted(
         (s for s in sizes if isinstance(s, types.PhotoSize | types.PhotoSizeProgressive)),
         key=lambda s: max(s.w, s.h),
     )
     if not sized:
         return None
-    return next((s for s in sized if max(s.w, s.h) >= min_side), sized[-1])
+    return str(next((s for s in sized if max(s.w, s.h) >= min_side), sized[-1]).type)
 
 
 def has_sound(document: Any) -> bool:
@@ -489,12 +493,19 @@ class TelethonUser:
         text = " ".join(" ".join(m.message.split()) for m in messages if m.message)
         return PostContent(text=text, images=tuple(pictures), speech=tuple(clips))
 
+    async def _photo(self, msg: Any) -> bytes | None:
+        """A photo, large enough to read the text on it; an empty download is logged."""
+        size = pick_photo_size(msg.photo.sizes)
+        data = await self._client.download_media(msg, bytes, thumb=size)
+        if not data:
+            logger.warning("photo {}: nothing downloaded at size {}", msg.photo.id, size)
+        return data or None
+
     async def _image(self, msg: Any) -> Image | None:
         if msg.media is None or isinstance(msg.media, types.MessageMediaWebPage):
             return None
         if msg.photo is not None:
-            size = pick_photo_size(msg.photo.sizes)
-            data = await self._client.download_media(msg, bytes, thumb=size)
+            data = await self._photo(msg)
             return Image(data, "image/jpeg") if data else None
         document = msg.document
         if document is None or document.mime_type not in IMAGE_MIMES:
@@ -554,9 +565,7 @@ class TelethonUser:
         if msg.media is None or isinstance(msg.media, types.MessageMediaWebPage):
             return None
         if msg.photo is not None:
-            size = pick_photo_size(msg.photo.sizes)
-            data = await self._client.download_media(msg, bytes, thumb=size)
-            return MediaSample(f"photo:{msg.photo.id}", data or None)
+            return MediaSample(f"photo:{msg.photo.id}", await self._photo(msg))
         document = msg.document
         if document is None:
             # a poll, a location, ...: nothing to compare, so the id is the post's own
